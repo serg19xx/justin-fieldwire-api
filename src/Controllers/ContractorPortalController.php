@@ -58,6 +58,88 @@ class ContractorPortalController
     }
 
     /**
+     * Build nested plan folder tree with files in each folder.
+     *
+     * @param list<array<string, mixed>> $folderRows
+     * @param list<array<string, mixed>> $fileRows
+     * @return list<array<string, mixed>>
+     */
+    private function buildPlanFolderTree(array $folderRows, array $fileRows): array
+    {
+        $filesByFolder = [];
+        foreach ($fileRows as $file) {
+            $folderId = isset($file['folder_id']) ? (int) $file['folder_id'] : 0;
+            if ($folderId <= 0) {
+                continue;
+            }
+            if (!isset($filesByFolder[$folderId])) {
+                $filesByFolder[$folderId] = [];
+            }
+            $filesByFolder[$folderId][] = [
+                'id' => (int) $file['id'],
+                'original_name' => $file['original_name'] ?? null,
+                'mime_type' => $file['mime_type'] ?? null,
+                'file_size' => isset($file['file_size']) ? (int) $file['file_size'] : null,
+                'folder_id' => $folderId,
+                'folder_name' => $file['folder_name'] ?? null,
+            ];
+        }
+
+        /** @var array<int, array<string, mixed>> $nodes */
+        $nodes = [];
+        foreach ($folderRows as $folder) {
+            $id = (int) $folder['id'];
+            $nodes[$id] = [
+                'id' => $id,
+                'name' => (string) ($folder['name'] ?? 'Folder'),
+                'parent_id' => $folder['parent_id'] !== null ? (int) $folder['parent_id'] : null,
+                'files' => $filesByFolder[$id] ?? [],
+                'children' => [],
+            ];
+        }
+
+        $childrenMap = [];
+        $rootIds = [];
+        foreach ($nodes as $id => $node) {
+            $parentId = $node['parent_id'];
+            if ($parentId !== null && isset($nodes[$parentId])) {
+                if (!isset($childrenMap[$parentId])) {
+                    $childrenMap[$parentId] = [];
+                }
+                $childrenMap[$parentId][] = $id;
+            } else {
+                $rootIds[] = $id;
+            }
+        }
+
+        $buildNode = function (int $id) use (&$buildNode, &$nodes, &$childrenMap): array {
+            $node = $nodes[$id];
+            $childIds = $childrenMap[$id] ?? [];
+            usort($childIds, static function (int $a, int $b) use (&$nodes): int {
+                return strcasecmp((string) ($nodes[$a]['name'] ?? ''), (string) ($nodes[$b]['name'] ?? ''));
+            });
+            $children = [];
+            foreach ($childIds as $childId) {
+                $children[] = $buildNode($childId);
+            }
+            $node['children'] = $children;
+
+            return $node;
+        };
+
+        usort($rootIds, static function (int $a, int $b) use (&$nodes): int {
+            return strcasecmp((string) ($nodes[$a]['name'] ?? ''), (string) ($nodes[$b]['name'] ?? ''));
+        });
+
+        $roots = [];
+        foreach ($rootIds as $rootId) {
+            $roots[] = $buildNode($rootId);
+        }
+
+        return $roots;
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function loadAssignedTasks(Connection $connection, int $projectId, ?int $contractorId, int $fallbackTaskId): array
@@ -185,7 +267,15 @@ class ContractorPortalController
             }
 
             $plans = [];
+            $planFolders = [];
             try {
+                $folderRows = $connection->executeQuery(
+                    'SELECT id, name, parent_id
+                     FROM fw_plan_folders
+                     WHERE project_id = ?
+                     ORDER BY name ASC',
+                    [$projectId]
+                )->fetchAllAssociative();
                 $plans = $connection->executeQuery(
                     'SELECT f.id, f.original_name, f.file_name, f.mime_type, f.file_size, f.folder_id,
                             fol.name AS folder_name
@@ -195,6 +285,7 @@ class ContractorPortalController
                      ORDER BY fol.name ASC, f.original_name ASC',
                     [$projectId]
                 )->fetchAllAssociative();
+                $planFolders = $this->buildPlanFolderTree($folderRows, $plans);
             } catch (\Throwable $e) {
                 $this->logger->warning('Plans unavailable for contractor portal', ['error' => $e->getMessage()]);
             }
@@ -294,6 +385,7 @@ class ContractorPortalController
                             'folder_name' => $p['folder_name'] ?? null,
                         ];
                     }, $plans),
+                    'plan_folders' => $planFolders,
                     'contractor' => $contractor,
                     'field_photos' => array_map(static function (array $p): array {
                         return [
