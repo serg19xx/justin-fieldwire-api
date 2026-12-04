@@ -1450,6 +1450,11 @@ class ApiRoutes
                 (new \App\Controllers\ContractorPortalController($this->logger))->downloadFieldPhoto((int) $photo_id);
             }
         });
+        Flight::route('POST /api/v1/contractor-portal/tasks/@task_id/field-photos', function ($task_id) use ($authMiddleware) {
+            if ($authMiddleware->handle()) {
+                (new \App\Controllers\ContractorPortalController($this->logger))->uploadFieldPhoto((int) $task_id);
+            }
+        });
         Flight::route('GET /api/v1/contractor-portal/plans/@file_id/download', function ($file_id) use ($authMiddleware) {
             if ($authMiddleware->handle()) {
                 (new \App\Controllers\ContractorPortalController($this->logger))->downloadPlanFile((int) $file_id);

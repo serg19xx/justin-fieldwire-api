@@ -15,6 +15,9 @@ use Monolog\Logger;
  */
 class ContractorPortalController
 {
+    private const MAX_FILE_SIZE_BYTES = 5242880; // 5MB
+    private const MAX_PHOTOS_PER_DAY = 30;
+
     private Logger $logger;
     private Database $database;
 
@@ -316,6 +319,304 @@ class ContractorPortalController
             $this->logger->error('Contractor photo download failed', ['error' => $e->getMessage()]);
             Flight::json(['error_code' => 500, 'status' => 'error', 'message' => $e->getMessage(), 'data' => null], 500);
         }
+    }
+
+    /**
+     * POST /api/v1/contractor-portal/tasks/{taskId}/field-photos
+     * Multipart: file|photo|attachment; optional slot=before|after (default after), work_date=YYYY-MM-DD
+     */
+    public function uploadFieldPhoto(int $taskId): void
+    {
+        $session = $this->denyIfNotContractor();
+        if ($session === null) {
+            return;
+        }
+
+        try {
+            $projectId = (int) ($session['project_id'] ?? 0);
+            $sessionTaskId = (int) ($session['task_id'] ?? 0);
+            $contractorId = isset($session['contractor_id']) && (int) $session['contractor_id'] > 0
+                ? (int) $session['contractor_id']
+                : null;
+            $connection = $this->database->getConnection();
+
+            $allowedTaskIds = array_map(
+                static fn (array $t): int => (int) $t['id'],
+                $this->loadAssignedTasks($connection, $projectId, $contractorId, $sessionTaskId)
+            );
+            if ($taskId <= 0 || !in_array($taskId, $allowedTaskIds, true)) {
+                Flight::json([
+                    'error_code' => 403,
+                    'status' => 'error',
+                    'message' => 'Task is not assigned to this contractor access',
+                    'data' => null,
+                ], 403);
+
+                return;
+            }
+
+            $contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
+            if (str_contains($contentType, 'multipart/form-data')) {
+                $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+                if ($contentLength > 0 && $_POST === [] && $_FILES === []) {
+                    Flight::json([
+                        'error_code' => 413,
+                        'status' => 'error',
+                        'message' => 'Upload failed: empty form data. File may exceed server limits.',
+                        'data' => null,
+                    ], 413);
+
+                    return;
+                }
+            }
+
+            $slotRaw = strtolower(trim((string) ($_POST['slot'] ?? $_GET['slot'] ?? 'after')));
+            $slot = in_array($slotRaw, ['before', 'after'], true) ? $slotRaw : 'after';
+
+            $workDateRaw = trim((string) ($_POST['work_date'] ?? $_GET['work_date'] ?? ''));
+            if ($workDateRaw === '') {
+                $workDate = (new \DateTimeImmutable('now', new \DateTimeZone('America/Toronto')))->format('Y-m-d');
+            } elseif (preg_match('/^\d{4}-\d{2}-\d{2}$/', $workDateRaw) !== 1) {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'Invalid work_date. Use YYYY-MM-DD',
+                    'data' => null,
+                ], 422);
+
+                return;
+            } else {
+                $workDate = $workDateRaw;
+            }
+
+            $count = (int) $connection->executeQuery(
+                'SELECT COUNT(*) FROM fw_task_field_photos
+                 WHERE project_id = ? AND task_id = ? AND work_date = ? AND slot IN (?, ?) AND deleted_at IS NULL',
+                [$projectId, $taskId, $workDate, 'before', 'after']
+            )->fetchOne();
+            if ($count >= self::MAX_PHOTOS_PER_DAY) {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'Maximum ' . self::MAX_PHOTOS_PER_DAY . ' photos for this day',
+                    'data' => null,
+                ], 422);
+
+                return;
+            }
+
+            $file = null;
+            foreach (['file', 'photo', 'attachment'] as $key) {
+                if (!isset($_FILES[$key]) || !is_array($_FILES[$key])) {
+                    continue;
+                }
+                $candidate = $_FILES[$key];
+                $uploadError = (int) ($candidate['error'] ?? UPLOAD_ERR_NO_FILE);
+                if ($uploadError === UPLOAD_ERR_OK) {
+                    $file = $candidate;
+                    break;
+                }
+                if ($uploadError !== UPLOAD_ERR_NO_FILE) {
+                    Flight::json([
+                        'error_code' => 422,
+                        'status' => 'error',
+                        'message' => 'File upload failed',
+                        'data' => null,
+                    ], 422);
+
+                    return;
+                }
+            }
+            if ($file === null) {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'Photo file is required',
+                    'data' => null,
+                ], 422);
+
+                return;
+            }
+
+            $size = (int) ($file['size'] ?? 0);
+            $tmpPath = (string) ($file['tmp_name'] ?? '');
+            $originalName = trim((string) ($file['name'] ?? ''));
+            if ($size <= 0 || $tmpPath === '' || $originalName === '') {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'Photo file is required',
+                    'data' => null,
+                ], 422);
+
+                return;
+            }
+            if ($size > self::MAX_FILE_SIZE_BYTES) {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'File is too large. Max size is 5MB',
+                    'data' => null,
+                ], 422);
+
+                return;
+            }
+
+            $mime = 'application/octet-stream';
+            if (function_exists('finfo_open')) {
+                $finfo = finfo_open(FILEINFO_MIME_TYPE);
+                if ($finfo !== false) {
+                    $detected = finfo_file($finfo, $tmpPath);
+                    finfo_close($finfo);
+                    if (is_string($detected) && $detected !== '') {
+                        $mime = $detected;
+                    }
+                }
+            }
+            if ($mime === 'application/octet-stream' && !empty($file['type'])) {
+                $mime = (string) $file['type'];
+            }
+            $ext = strtolower((string) pathinfo($originalName, PATHINFO_EXTENSION));
+            $allowedExt = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'heic', 'heif'];
+            if (!str_starts_with(strtolower($mime), 'image/') && !in_array($ext, $allowedExt, true)) {
+                Flight::json([
+                    'error_code' => 422,
+                    'status' => 'error',
+                    'message' => 'Only image files are allowed (JPG, PNG, WebP, GIF)',
+                    'data' => null,
+                ], 422);
+
+                return;
+            }
+
+            $safeOriginal = str_replace(["\r", "\n"], '', basename($originalName));
+            if ($safeOriginal === '') {
+                $safeOriginal = 'photo.jpg';
+            }
+            $storedFileName = time() . '_' . bin2hex(random_bytes(4)) . '_' . $safeOriginal;
+            $relativePath = '/uploads/task-field-photos'
+                . '/p-' . $projectId
+                . '/t-' . $taskId
+                . '/d-' . $workDate
+                . '/' . $slot
+                . '/' . $storedFileName;
+            $fullPath = dirname(__DIR__, 2) . '/public' . $relativePath;
+            $dirPath = dirname($fullPath);
+            if (!is_dir($dirPath) && !mkdir($dirPath, 0755, true) && !is_dir($dirPath)) {
+                Flight::json([
+                    'error_code' => 500,
+                    'status' => 'error',
+                    'message' => 'Storage error',
+                    'data' => null,
+                ], 500);
+
+                return;
+            }
+            if (!move_uploaded_file($tmpPath, $fullPath)) {
+                Flight::json([
+                    'error_code' => 500,
+                    'status' => 'error',
+                    'message' => 'Storage error',
+                    'data' => null,
+                ], 500);
+
+                return;
+            }
+
+            $uploadedBy = $this->resolveUploaderUserId($connection, $session, $projectId);
+            if ($uploadedBy <= 0) {
+                @unlink($fullPath);
+                Flight::json([
+                    'error_code' => 500,
+                    'status' => 'error',
+                    'message' => 'Unable to attribute upload to a user account',
+                    'data' => null,
+                ], 500);
+
+                return;
+            }
+
+            $connection->insert('fw_task_field_photos', [
+                'project_id' => $projectId,
+                'task_id' => $taskId,
+                'work_date' => $workDate,
+                'slot' => $slot,
+                'file_name' => ltrim($relativePath, '/'),
+                'original_name' => $safeOriginal,
+                'mime_type' => $mime,
+                'file_size' => $size,
+                'uploaded_by' => $uploadedBy,
+                'uploaded_at' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s.u'),
+            ]);
+            $id = (int) $connection->lastInsertId();
+
+            Flight::json([
+                'error_code' => 0,
+                'status' => 'success',
+                'message' => 'Photo uploaded',
+                'data' => [
+                    'id' => $id,
+                    'project_id' => $projectId,
+                    'task_id' => $taskId,
+                    'work_date' => $workDate,
+                    'slot' => $slot,
+                    'original_name' => $safeOriginal,
+                    'mime_type' => $mime,
+                    'size_bytes' => $size,
+                ],
+            ], 201);
+        } catch (\Throwable $e) {
+            $this->logger->error('Contractor photo upload failed', ['error' => $e->getMessage()]);
+            Flight::json(['error_code' => 500, 'status' => 'error', 'message' => $e->getMessage(), 'data' => null], 500);
+        }
+    }
+
+    /**
+     * uploaded_by has FK to fw_users; contractor sessions have user id 0.
+     * Prefer the staff member who issued the access key.
+     *
+     * @param array<string, mixed> $session
+     */
+    private function resolveUploaderUserId(Connection $connection, array $session, int $projectId): int
+    {
+        $accessKeyId = isset($session['access_key_id']) ? (int) $session['access_key_id'] : 0;
+        if ($accessKeyId > 0) {
+            $createdBy = $connection->executeQuery(
+                'SELECT created_by FROM fw_task_access_keys WHERE id = ? LIMIT 1',
+                [$accessKeyId]
+            )->fetchOne();
+            if ($createdBy !== false && $createdBy !== null && (int) $createdBy > 0) {
+                return (int) $createdBy;
+            }
+        }
+
+        $pm = $connection->executeQuery(
+            "SELECT u.id
+             FROM fw_prj_team_members pt
+             INNER JOIN fw_users u ON u.id = pt.user_id
+             WHERE pt.project_id = ? AND u.archived_at IS NULL
+             ORDER BY CASE
+               WHEN LOWER(COALESCE(pt.role_in_project, '')) LIKE '%manager%' THEN 0
+               WHEN LOWER(COALESCE(pt.role_in_project, '')) LIKE '%lead%' THEN 1
+               ELSE 2
+             END, u.id ASC
+             LIMIT 1",
+            [$projectId]
+        )->fetchOne();
+        if ($pm !== false && $pm !== null && (int) $pm > 0) {
+            return (int) $pm;
+        }
+
+        $admin = $connection->executeQuery(
+            "SELECT u.id
+             FROM fw_users u
+             INNER JOIN fw_glob_roles r ON r.id = u.role_id
+             WHERE r.code = 'admin' AND u.archived_at IS NULL
+             ORDER BY u.id ASC
+             LIMIT 1"
+        )->fetchOne();
+
+        return $admin !== false && $admin !== null ? (int) $admin : 0;
     }
 
     /**
