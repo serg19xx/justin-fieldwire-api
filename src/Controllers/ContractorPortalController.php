@@ -199,6 +199,34 @@ class ContractorPortalController
                 $this->logger->warning('Plans unavailable for contractor portal', ['error' => $e->getMessage()]);
             }
 
+            $jobEvents = [];
+            try {
+                $jobEvents = $connection->executeQuery(
+                    'SELECT e.id, e.title, e.description, e.location, e.start_at, e.end_at, e.all_day, e.requires_presence
+                     FROM fw_calendar_events e
+                     WHERE e.project_id = ?
+                     ORDER BY e.start_at ASC',
+                    [$projectId]
+                )->fetchAllAssociative();
+            } catch (\Throwable $e) {
+                $this->logger->warning('Job calendar events unavailable for contractor portal', ['error' => $e->getMessage()]);
+            }
+
+            $jobTasks = [];
+            try {
+                $jobTasks = $connection->executeQuery(
+                    'SELECT id, name, category, status, start_planned, end_planned, start_time, end_time, milestone
+                     FROM fw_prj_tasks
+                     WHERE project_id = ?
+                       AND (start_planned IS NOT NULL OR end_planned IS NOT NULL)
+                     ORDER BY start_planned IS NULL ASC, start_planned ASC, name ASC',
+                    [$projectId]
+                )->fetchAllAssociative();
+            } catch (\Throwable $e) {
+                $this->logger->warning('Job tasks unavailable for contractor portal calendar', ['error' => $e->getMessage()]);
+            }
+
+            $myTaskIds = array_map(static fn (array $t): int => (int) $t['id'], $tasks);
             $projectName = $primary['project_name'] ?? null;
 
             Flight::json([
@@ -224,6 +252,38 @@ class ContractorPortalController
                             'category' => $t['category'] ?? null,
                         ];
                     }, $tasks),
+                    'job_calendar' => [
+                        'events' => array_map(static function (array $e): array {
+                            return [
+                                'id' => (int) $e['id'],
+                                'title' => (string) ($e['title'] ?? ''),
+                                'description' => $e['description'] ?? null,
+                                'location' => $e['location'] ?? null,
+                                'start_at' => $e['start_at'] ?? null,
+                                'end_at' => $e['end_at'] ?? null,
+                                'all_day' => (bool) (int) ($e['all_day'] ?? 0),
+                                'requires_presence' => (bool) (int) ($e['requires_presence'] ?? 0),
+                                'source' => 'event',
+                            ];
+                        }, $jobEvents),
+                        'tasks' => array_map(static function (array $t) use ($myTaskIds): array {
+                            $id = (int) $t['id'];
+
+                            return [
+                                'id' => $id,
+                                'name' => (string) ($t['name'] ?? ''),
+                                'category' => $t['category'] ?? null,
+                                'status' => $t['status'] ?? null,
+                                'start_planned' => $t['start_planned'] ?? null,
+                                'end_planned' => $t['end_planned'] ?? null,
+                                'start_time' => $t['start_time'] ?? null,
+                                'end_time' => $t['end_time'] ?? null,
+                                'milestone' => $t['milestone'] ?? null,
+                                'mine' => in_array($id, $myTaskIds, true),
+                                'source' => 'task',
+                            ];
+                        }, $jobTasks),
+                    ],
                     'plans' => array_map(static function (array $p): array {
                         return [
                             'id' => (int) $p['id'],
